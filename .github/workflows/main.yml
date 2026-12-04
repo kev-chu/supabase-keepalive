@@ -1,12 +1,72 @@
 
-- name: Write to Supabase database
-  env:
-    SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-    SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-  run: |
-    curl --fail-with-body --show-error --silent \
-      -X POST "$SUPABASE_URL/rest/v1/keepalive" \
-      -H "apikey: $SUPABASE_SECRET_KEY" \
-      -H "Content-Type: application/json" \
-      -d '{"created_at":"now"}' \
-      -w '\nHTTP Status: %{http_code}\n'
+name: Supabase Keepalive
+
+on:
+  schedule:
+    - cron: '17 6,14,22 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
+jobs:
+  heartbeat:
+    name: Database heartbeat
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Insert heartbeat into Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$SUPABASE_URL" || -z "$SUPABASE_SECRET_KEY" ]]; then
+            echo "ERROR: Supabase secrets are missing."
+            exit 1
+          fi
+
+          echo "Sending database heartbeat..."
+
+          HTTP_STATUS=$(curl \
+            --silent \
+            --show-error \
+            --fail-with-body \
+            --output response.json \
+            --write-out '%{http_code}' \
+            --max-time 30 \
+            --request POST \
+            "${SUPABASE_URL%/}/rest/v1/keepalive" \
+            --header "apikey: $SUPABASE_SECRET_KEY" \
+            --header "Content-Type: application/json" \
+            --header "Prefer: return=representation" \
+            --data '{"name":"keepalive"}')
+
+          echo "HTTP status: $HTTP_STATUS"
+
+          if [[ "$HTTP_STATUS" != "201" ]]; then
+            echo "ERROR: Unexpected HTTP response."
+            cat response.json
+            exit 1
+          fi
+
+          if ! jq -e '
+            type == "array" and
+            length == 1 and
+            (.[0].id | type == "number") and
+            (.[0].created_at != null)
+          ' response.json > /dev/null; then
+            echo "ERROR: Database response did not contain a valid inserted record."
+            cat response.json
+            exit 1
+          fi
+
+          echo "SUCCESS: Heartbeat inserted and verified."
+          jq '.[0] | {id, name, created_at}' response.json
